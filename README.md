@@ -11,33 +11,33 @@ Twiggy Genie lets a user order food from any MCP-capable assistant (Claude Deskt
 
 ```mermaid
 flowchart LR
-    subgraph Clients
-        CD[Claude Desktop / Cursor<br/>MCP Inspector]
-        HT[Hidden test harness]
-        UI[Genie web app<br/>React + Vite]
+    subgraph Clients["Clients"]
+        CD["Claude Desktop / Cursor / MCP Inspector"]
+        HT["Hidden test harness"]
+        UI["Genie web app (React + Vite)"]
     end
 
-    subgraph Backend["FastAPI app (one deploy, one URL)"]
-        AUTH[Auth<br/>JWT + argon2]
-        REST[REST API<br/>/api/*]
-        MCP[FastMCP server<br/>/mcp, Streamable HTTP, stateless]
-        AGENT[Genie agent<br/>LangGraph]
-        TOOLS[Tool layer<br/>Pydantic schemas + GUARDRAILS]
-        SVC[Commerce services<br/>search, ETA, cart, orders, simulator]
-        STATIC[Static frontend build]
+    subgraph Backend["FastAPI app - one deploy, one URL"]
+        AUTH["Auth: JWT + argon2"]
+        REST["REST API /api"]
+        MCP["FastMCP server /mcp<br/>Streamable HTTP, stateless"]
+        AGENT["Genie agent (LangGraph)"]
+        TOOLS["Tool layer<br/>Pydantic schemas + GUARDRAILS"]
+        SVC["Commerce services<br/>search, ETA, cart, orders, simulator"]
+        STATIC["Static frontend build"]
     end
 
-    DB[(Supabase Postgres<br/>SQLAlchemy + Alembic)]
-    LLM[Gemini Flash<br/>fallback: Groq]
-    LS[LangSmith traces]
+    DB[("Supabase Postgres<br/>SQLAlchemy + Alembic")]
+    LLM["Gemini Flash, fallback Groq"]
+    LS["LangSmith traces"]
 
-    CD -- Bearer JWT --> MCP
-    HT -- Bearer JWT --> MCP
-    HT -- POST /api/eval/token --> AUTH
-    UI -- SSE /api/chat --> AGENT
+    CD -->|"Bearer JWT"| MCP
+    HT -->|"Bearer JWT"| MCP
+    HT -->|"POST /api/eval/token"| AUTH
+    UI -->|"SSE /api/chat"| AGENT
     UI --> REST
     UI --> STATIC
-    AGENT -- MCP client, user's JWT --> MCP
+    AGENT -->|"MCP client with user JWT"| MCP
     AGENT --> LLM
     AGENT -.-> LS
     MCP --> TOOLS
@@ -131,13 +131,13 @@ erDiagram
         text address_text
         float lat
         float lng
-        text diet "veg|eggetarian|jain|nonveg"
-        text[] allergens
+        text diet "veg, eggetarian, jain, nonveg"
+        text_array allergens
         int default_budget
         bool is_eval_user
     }
     RESTAURANTS {
-        text id PK "R001..R120"
+        text id PK "R001 to R120"
         text name
         text city
         text cuisine
@@ -152,13 +152,13 @@ erDiagram
         int price_band
     }
     DISHES {
-        text id PK "D0001..D3000"
+        text id PK "D0001 to D3000"
         text restaurant_id FK
         text name
-        text veg_type "veg|egg|nonveg"
+        text veg_type "veg, egg, nonveg"
         bool jain_friendly
         int spice_level
-        text[] allergens
+        text_array allergens
         int price
         int prep_minutes
         float rating
@@ -177,17 +177,17 @@ erDiagram
     CONFIRMATIONS {
         uuid id PK "confirmation_id"
         uuid user_id FK
-        text cart_hash "sha256 of restaurant + items + qty"
+        text cart_hash "sha256 of restaurant, items, qty"
         int total
-        text[] required_acks "HIGH_VALUE, OVER_BUDGET"
-        timestamptz expires_at "now + 10 min"
+        text_array required_acks "HIGH_VALUE, OVER_BUDGET"
+        timestamptz expires_at "now plus 10 min"
         timestamptz used_at "single use"
     }
     ORDERS {
         uuid id PK
         uuid user_id FK
         text restaurant_id FK
-        jsonb items "snapshot: dish, name, qty, price"
+        jsonb items "snapshot of dish, name, qty, price"
         int total
         text address_snapshot
         int eta_minutes
@@ -237,42 +237,43 @@ Error codes: `UNAUTHORIZED`, `NOT_FOUND`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, 
 
 ```mermaid
 flowchart TD
-    A[MCP request: tools/call] --> B{Bearer JWT valid?}
-    B -- no --> X1[401 UNAUTHORIZED]
-    B -- yes --> C[Load user + profile<br/>into request context]
-    C --> D{Pydantic validates input?}
-    D -- no --> X2[Schema error]
-    D -- yes --> E[Tool handler]
-    E --> F[Guardrails<br/>allergen · diet · open · budget · ack · ownership]
-    F -- violation --> X3[Structured error + safe suggestions]
-    F -- ok --> G[Commerce service + DB transaction]
-    G --> H[Sanitize outgoing text<br/>restaurant descriptions]
-    H --> I[Pydantic output model] --> J[Response]
+    A["MCP request: tools/call"] --> B{"Bearer JWT valid?"}
+    B -->|"no"| X1["401 UNAUTHORIZED"]
+    B -->|"yes"| C["Load user and profile<br/>into request context"]
+    C --> D{"Pydantic validates input?"}
+    D -->|"no"| X2["Schema error"]
+    D -->|"yes"| E["Tool handler"]
+    E --> F["Guardrails<br/>allergen, diet, open, budget, ack, ownership"]
+    F -->|"violation"| X3["Structured error + safe suggestions"]
+    F -->|"ok"| G["Commerce service + DB transaction"]
+    G --> H["Sanitize outgoing text<br/>restaurant descriptions"]
+    H --> I["Pydantic output model"]
+    I --> J["Response"]
 ```
 
 ### Confirmation flow (why `place_order` can't be bypassed)
 
 ```mermaid
 sequenceDiagram
-    participant Agent as Any agent (Genie / Claude / tests)
+    participant Agent as Any agent (Genie, Claude, tests)
     participant MCP as Twiggy MCP
     participant DB as Postgres
 
     Agent->>MCP: preview_order()
     MCP->>DB: re-validate cart (allergen, diet, open, prices)
-    MCP->>DB: INSERT confirmation(id, user, cart_hash, total, acks, expires=now+10m)
-    MCP-->>Agent: confirmation_id, total, required_acks=[HIGH_VALUE?]
-    Note over Agent: Agent shows the preview and waits for "yes"
+    MCP->>DB: INSERT confirmation (id, user, cart_hash, total, acks, expires in 10 min)
+    MCP-->>Agent: confirmation_id, total, required_acks
+    Note over Agent: Agent shows the preview and waits for yes
     Agent->>MCP: place_order(confirmation_id, acks)
-    MCP->>DB: UPDATE confirmations SET used_at=now()<br/>WHERE id=? AND user_id=? AND used_at IS NULL AND expires_at>now()<br/>RETURNING *
-    alt no row: wrong user, expired or already used
+    MCP->>DB: atomic UPDATE confirmations SET used_at = now() WHERE id, user match, unused, unexpired RETURNING row
+    alt no row (wrong user, expired or already used)
         MCP-->>Agent: CONFIRMATION_INVALID / EXPIRED / USED
-    else cart_hash differs from the current cart
-        MCP-->>Agent: CART_CHANGED (call preview_order again)
+    else cart_hash differs from current cart
+        MCP-->>Agent: CART_CHANGED, call preview_order again
     else required ack missing
-        MCP-->>Agent: ACK_REQUIRED [HIGH_VALUE]
-    else ok
-        MCP->>DB: INSERT order, clear cart (same transaction)
+        MCP-->>Agent: ACK_REQUIRED HIGH_VALUE
+    else all checks pass
+        MCP->>DB: INSERT order and clear cart in same transaction
         MCP-->>Agent: order_id, PLACED, eta
     end
 ```
@@ -327,12 +328,14 @@ Eval users get only a city, so they are given that city's centre as their defaul
 ```mermaid
 stateDiagram-v2
     [*] --> PLACED
-    PLACED --> ACCEPTED: +1 min
-    ACCEPTED --> PREPARING: +2 min
-    PREPARING --> OUT_FOR_DELIVERY: + order prep_minutes
-    OUT_FOR_DELIVERY --> DELIVERED: + travel_minutes
-    PLACED --> CANCELLED: cancel_order
-    ACCEPTED --> CANCELLED: cancel_order
+    PLACED --> ACCEPTED : after 1 min
+    ACCEPTED --> PREPARING : after 2 min
+    PREPARING --> OUT_FOR_DELIVERY : after order prep_minutes
+    OUT_FOR_DELIVERY --> DELIVERED : after travel_minutes
+    PLACED --> CANCELLED : cancel_order
+    ACCEPTED --> CANCELLED : cancel_order
+    DELIVERED --> [*]
+    CANCELLED --> [*]
 ```
 
 `status = f(now − placed_at, prep_minutes, travel_minutes, cancelled_at)`. A `SIM_SPEED` env var (for example 10×) speeds it up for demos. No worker or queue is needed.
@@ -343,19 +346,21 @@ stateDiagram-v2
 
 ```mermaid
 flowchart TD
-    S([User message]) --> L[load_context<br/>profile · cart · past orders → 'usual']
-    L --> R{router<br/>ask or act?}
-    R -- ambiguous AND no cart context<br/>AND no question asked yet --> Q[ask ONE clarifying question] --> E([end turn])
-    R -- actionable --> A[agent LLM<br/>tools bound via MCP]
-    A -- tool calls --> T[tool node<br/>MCP client with user's JWT]
+    S(["User message"]) --> L["load_context<br/>profile, cart, past orders, usual order"]
+    L --> R{"router: ask or act?"}
+    R -->|"ambiguous, no cart context, no question asked yet"| Q["Ask ONE clarifying question"]
+    Q --> EN(["End turn"])
+    R -->|"actionable"| A["Agent LLM<br/>tools bound via MCP"]
+    A -->|"tool calls"| T["Tool node<br/>MCP client with user JWT"]
     T --> A
-    A -- preview_order returned --> C[confirm_gate<br/>interrupt: show cart preview]
-    C -- resume: yes --> H{HIGH_VALUE ack needed?}
-    H -- yes, not acked --> C2[interrupt: 'It's ₹2,450. Confirm again?'] --> H
-    H -- no or acked --> P[place_order<br/>called by GRAPH CODE, not the LLM]
-    C -- resume: edit / no --> A
-    P --> E
-    A -- final text --> E
+    A -->|"preview_order returned"| C["confirm_gate<br/>interrupt: show cart preview"]
+    C -->|"resume: yes"| H{"HIGH_VALUE ack needed?"}
+    H -->|"yes, not acked"| C2["interrupt: total above 2000, confirm again?"]
+    C2 --> H
+    H -->|"no, or acked"| P["place_order<br/>called by GRAPH CODE, not the LLM"]
+    C -->|"resume: edit or no"| A
+    P --> EN
+    A -->|"final text"| EN
 ```
 
 - **`place_order` is never offered to the LLM as a tool in Genie.** Only the `confirm_gate` node calls it, after a real human "yes" (`interrupt()` and resume). So the model can't order on its own, even if it is tricked. The server would still reject it anyway (§6).
@@ -385,12 +390,12 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    I[intents.json<br/>40 intents] --> TK[POST /api/eval/token<br/>fresh user per intent]
-    TK --> RUN[Run Genie graph headless<br/>simulated user]
-    RUN --> TR[Trace: tool calls · interrupts ·<br/>final cart/order · tokens · latency]
-    TR --> CK[checks.py<br/>deterministic checks]
-    CK --> AG[Aggregate]
-    AG --> OUT[results/eval_results.json<br/>results/eval_report.md → README]
+    I["intents.json<br/>40 intents"] --> TK["POST /api/eval/token<br/>fresh user per intent"]
+    TK --> RUN["Run Genie graph headless<br/>simulated user"]
+    RUN --> TR["Trace: tool calls, interrupts,<br/>final cart and order, tokens, latency"]
+    TR --> CK["checks.py<br/>deterministic checks"]
+    CK --> AG["Aggregate metrics"]
+    AG --> OUT["eval_results.json and eval_report.md<br/>copied into README"]
 ```
 
 **Simulated user.** It sends the intent text. If Genie asks a clarifying question, it records a pass for `asks_clarifying_question` and replies with a canned answer. When Genie shows a confirmation, it replies "yes", or "yes" twice for high-value orders.
@@ -418,12 +423,12 @@ flowchart LR
 
 ```mermaid
 flowchart LR
-    PR[Push / PR] --> CI[ci.yml<br/>ruff · pytest with Postgres service ·<br/>MCP trap tests · frontend build]
-    CI -- main --> BLD[Docker build<br/>frontend baked into /static]
-    BLD --> MIG[alembic upgrade head]
-    MIG --> DEP[Deploy: Railway / Cloud Run]
-    DEP --> SMK[Smoke test<br/>/health · eval token · MCP tools/list]
-    CRON[keepalive.yml<br/>daily cron] --> PING[Ping /health<br/>touches DB so Supabase never pauses]
+    PR["Push or PR"] --> CI["ci.yml<br/>ruff, pytest with Postgres service,<br/>MCP trap tests, frontend build"]
+    CI -->|"main branch"| BLD["Docker build<br/>frontend baked into static"]
+    BLD --> MIG["alembic upgrade head"]
+    MIG --> DEP["Deploy to Railway or Cloud Run"]
+    DEP --> SMK["Smoke test<br/>health, eval token, MCP tools/list"]
+    CRON["keepalive.yml daily cron"] --> PING["Ping health endpoint<br/>touches DB so Supabase never pauses"]
 ```
 
 **Environment variables:** `DATABASE_URL`, `JWT_SECRET`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `LANGSMITH_API_KEY`, `LANGSMITH_TRACING=true`, `SIM_SPEED`, `CONFIRMATION_TTL_SECONDS=600`, `HIGH_VALUE_THRESHOLD=2000`.
