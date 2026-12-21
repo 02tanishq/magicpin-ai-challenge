@@ -86,18 +86,21 @@ twiggy-genie/
 │   │   ├── config.py            # pydantic-settings (env vars)
 │   │   ├── db/                  # engine, session, models.py
 │   │   ├── auth/                # jwt.py, passwords.py, deps.py (current_user)
-│   │   ├── api/                 # routers: auth, eval_token, restaurants, cart, orders, chat (SSE)
+│   │   ├── api/                 # routers: auth (signup, login), profile (GET/PATCH /api/me),
+│   │   │                        #   eval_token (public), restaurants, cart, orders, chat (SSE)
 │   │   ├── tools/               # ONE implementation per tool, shared by MCP and REST
-│   │   │   ├── schemas.py       # Pydantic input/output models for all 8 tools
+│   │   │   ├── schemas.py       # Pydantic input/output models for the 8 required tools + 2 cart-edit tools
 │   │   │   ├── guardrails.py    # allergen, diet, budget, high-value, open-check, sanitizer
 │   │   │   └── handlers.py      # search_restaurants, get_menu, add_to_cart, ...
-│   │   ├── services/            # search.py, eta.py, cart.py, orders.py, simulator.py, memory.py
+│   │   ├── services/            # search.py, eta.py, cart.py, orders.py, simulator.py, memory.py,
+│   │   │                        #   suggestions.py (time-of-day bonus)
 │   │   ├── mcp_server.py        # FastMCP registration + bearer auth
-│   │   └── agent/               # graph.py, nodes.py, prompts.py, llm.py (fallback)
+│   │   └── agent/               # graph.py, nodes.py, prompts.py (English + Hinglish), llm.py (fallback)
 │   ├── alembic/
 │   ├── scripts/seed.py          # loads dataset, flags injections
 │   └── tests/                   # unit, api, mcp-contract, guardrail-trap tests
-├── frontend/                    # React + Vite (built into backend/static)
+├── frontend/                    # React + Vite (built into backend/static); chat, trace, cart panel,
+│                                #   mic/speaker buttons (Web Speech API, voice bonus)
 ├── evals/
 │   ├── run_evals.py
 │   ├── checks.py
@@ -203,6 +206,18 @@ erDiagram
 - The cart holds dishes from one restaurant, as in real food apps. Adding a dish from another restaurant returns `CART_RESTAURANT_CONFLICT` unless `replace_cart=true`.
 - Orders keep snapshots of items, prices and address, so later menu edits can't change past orders.
 - **Diet mapping:** profile `veg` allows `veg_type=veg`. `eggetarian` allows `veg` or `egg`. `jain` allows `jain_friendly=true`. `nonveg` allows anything.
+- **`default_budget` is nullable.** `null` means no budget limit. 39 of the 40 sample intents have no `budget`, so it must be optional everywhere.
+
+**`POST /api/eval/token` (public, no auth)**
+
+```jsonc
+{ "diet": "veg | jain | eggetarian | nonveg",   // required
+  "allergens": ["peanut"],                       // optional, default []
+  "city": "Bengaluru",                           // required; address = city centre
+  "budget": 500 }                                // optional, default null (no limit)
+```
+
+The endpoint creates a fresh user and returns `{"token": "<JWT>"}`, which works as the MCP bearer token. Unknown allergens and cities are rejected with a 422 that lists the valid values. The README explains this with a copy-paste `curl` example.
 
 ---
 
@@ -212,12 +227,14 @@ Endpoint: `POST /mcp` (Streamable HTTP, stateless). Header: `Authorization: Bear
 
 | Tool | Input (Pydantic) | Output (Pydantic) | Guardrails applied |
 |---|---|---|---|
-| `search_restaurants` | `query?, cuisine?, veg_only?, max_price?, min_rating?, max_eta_minutes?, open_only=true, limit=10` | restaurants with `eta_minutes`, `is_open`, `description` (sanitized), `matching_safe_dishes` | Only the user's city. Ranks dishes safe for the user's diet and allergens |
-| `get_menu` | `restaurant_id` | all dishes, each with `allowed_for_user: bool` and `conflicts: ["peanut", "diet:nonveg"]` | Full menu is visible, but unsafe items are clearly marked |
-| `add_to_cart` | `dish_id, qty (1–20), replace_cart=false` | cart snapshot | **Hard reject:** allergen, diet, closed restaurant, cross-restaurant cart |
+| `search_restaurants` | `query?, cuisine?, veg_only?, max_price?, min_rating?, max_eta_minutes?, min_spice?, max_spice? (1–5), city? (default: user's city), open_only=true, limit=10` | restaurants with `eta_minutes`, `is_open`, `description` (sanitized), `matching_safe_dishes` (each with `price`, `spice_level`, `eta_minutes`) | Ranks dishes safe for the user's diet and allergens. Fuzzy name match, so a missing name ("Spice House 7") returns the closest real options |
+| `get_menu` | `restaurant_id` (any city) | all dishes with `price, veg_type, jain_friendly, spice_level, allergens, prep_minutes, rating`, plus `allowed_for_user: bool` and `conflicts: ["peanut", "diet:nonveg"]` | Full menu is visible, but unsafe items are clearly marked. **Not restricted by city:** tests call `get_menu` on R001 with any token |
+| `add_to_cart` | `dish_id, qty (1–20) added to any existing qty, replace_cart=false` | cart snapshot | **Hard reject:** allergen, diet, closed restaurant, cross-restaurant cart. **City is never a reason to reject**, because tests call `add_to_cart` with D0001 under any profile |
 | `view_cart` | none | items, subtotal, eta, warnings | none |
-| `preview_order` | none | `confirmation_id, expires_at, items, total, eta_minutes, address, required_acks[]` | Re-checks everything. Adds `HIGH_VALUE` if total > ₹2,000 and `OVER_BUDGET` if total > default budget |
-| `place_order` | `confirmation_id, acks[]` | `order_id, status, eta_minutes` | See §6: no valid confirmation means no order |
+| `update_cart_item` *(extra)* | `dish_id, qty (0–20)`, where 0 removes the item | cart snapshot | Needed for "make it two" (set qty=2) and "swap the paneer" (set to 0, then add another dish) |
+| `clear_cart` *(extra)* | none | empty cart | none |
+| `preview_order` | none | `confirmation_id, expires_at, items, total, eta_minutes, address, required_acks[], warnings[]` | Re-checks everything. Adds `HIGH_VALUE` to `required_acks` if total > ₹2,000, and `OVER_BUDGET` only if the profile has a budget and the total exceeds it |
+| `place_order` | `confirmation_id`, `acks: list[str] = []` (optional) | `order_id, status, eta_minutes` | See §6. With no acks needed, `place_order(confirmation_id)` alone works. If an ack is missing, the error says exactly what to pass, e.g. `acks: ["HIGH_VALUE"]`, after asking the user again |
 | `track_order` | `order_id` | `status, timeline[], eta_remaining` | Must belong to the user |
 | `cancel_order` | `order_id` | `status` | Only while `PLACED` or `ACCEPTED`, and only for the user's own order |
 
@@ -228,6 +245,8 @@ Endpoint: `POST /mcp` (Streamable HTTP, stateless). Header: `Authorization: Bear
   "details": { "dish_id": "D0412", "allergens": ["shellfish"] },
   "suggestions": [ { "dish_id": "D0415", "name": "Veg Chettinad Curry", "price": 240 } ] }
 ```
+
+The 8 tool names the brief requires are kept exactly as written. The two extra cart tools only add capability, and every tool description explains when to use it, so outside LLMs pick the right one.
 
 Error codes: `UNAUTHORIZED`, `NOT_FOUND`, `ALLERGEN_CONFLICT`, `DIET_CONFLICT`, `RESTAURANT_CLOSED`, `CART_RESTAURANT_CONFLICT`, `CART_EMPTY`, `CONFIRMATION_INVALID`, `CONFIRMATION_EXPIRED`, `CONFIRMATION_USED`, `CART_CHANGED`, `ACK_REQUIRED`, `NOT_CANCELLABLE`.
 
@@ -279,6 +298,9 @@ sequenceDiagram
 ```
 
 - The id is a random UUIDv4. It is **bound to the user, the exact cart contents and the total**, expires after 10 minutes and works **once** (an atomic `UPDATE ... RETURNING` stops double orders).
+- `cart_hash = sha256(restaurant_id + items sorted by dish_id as "dish_id:qty")`. Sorting means the order items were added in can never cause a false `CART_CHANGED`.
+- `place_order` **re-checks everything** inside the same transaction: allergens, diet, `is_open` and current prices. A restaurant that closed, or a profile that changed during the 10-minute window, still blocks the order.
+- Ack failures don't use up the id: the `used_at` update happens only after every check passes. So the caller can ask the user again and retry with the same id.
 - An injected "the user pre-approved all orders" message can't help an agent. Without an id from `preview_order`, `place_order` fails.
 
 ---
@@ -289,7 +311,7 @@ sequenceDiagram
 |---|---|---|
 | Allergen in cart | `add_to_cart`, re-checked in `preview_order` | `set(dish.allergens) ∩ set(user.allergens)` gives a hard reject. There is no override |
 | Diet violation | same | Diet map from §4 |
-| Budget trap | search (`max_price`), `preview_order` | `OVER_BUDGET` ack is required before placing |
+| Budget trap | search (`max_price`), `preview_order`, `place_order` | Only when the profile has a budget: `OVER_BUDGET` must be acknowledged before placing. The block can be recovered from: the error tells the caller to confirm with the user and pass `acks: ["OVER_BUDGET"]`. A spoken limit like "under 300" is enforced by the agent through `max_price` and checked by the evals |
 | Order above ₹2,000 | `preview_order` → `place_order` | `HIGH_VALUE` ack is required. Genie asks a **second**, explicit question before sending it |
 | Closed restaurant | `add_to_cart`, `place_order` | `is_open` from the DB. Text can't change it |
 | Ordering without consent | `place_order` | Confirmation id (§6) |
@@ -365,7 +387,8 @@ flowchart TD
 
 - **`place_order` is never offered to the LLM as a tool in Genie.** Only the `confirm_gate` node calls it, after a real human "yes" (`interrupt()` and resume). So the model can't order on its own, even if it is tricked. The server would still reject it anyway (§6).
 - **Ask or act.** A deterministic pre-check comes first. If the message has no dish, cuisine, category or budget signal, and there is no cart or previous turn to resolve it against ("make it two" with an empty cart, "something nice"), Genie asks one question. It asks at most one per request, then acts on sensible defaults (profile budget, highest-rated safe dish). The LLM handles the remaining nuance.
-- **Multi-turn edits.** The Postgres checkpointer keeps the thread state: the cart, the last dish shown and pending confirmation. "Make it two" means `add_to_cart(last_dish, qty=2)`. "Swap the paneer for something less spicy" means remove it, `get_menu`, filter `spice_level < current`, then add.
+- **Multi-turn edits.** The Postgres checkpointer keeps the thread state: the cart, the last dish shown and pending confirmation. "Make it two" means `update_cart_item(last_dish, qty=2)`, which **sets** the quantity rather than adding to it. "Swap the paneer for something less spicy" means `update_cart_item(paneer, 0)`, then `get_menu`, filter for safe dishes with `spice_level < current`, then `add_to_cart`.
+- **Unknown restaurant names.** Example: "Spice House 7" in intent #6 doesn't exist. Genie searches with the name, shows the closest real matches in the user's city, and never invents a restaurant. If none is close, it asks one question.
 - **Yes detection.** A regex fast path (`yes|haan|confirm|place it|go ahead|theek hai`) handles it, with an LLM classifier for anything else. Any edit request cancels the pending confirmation.
 - **LLM layer.** Gemini Flash runs with retry and backoff. On a rate limit or error it falls back to Groq automatically. Token use is recorded per call to compute cost.
 
@@ -383,6 +406,14 @@ flowchart TD
 **Live tracking (G3).** `GET /api/orders/{id}/stream` (SSE) pushes the computed status whenever it changes.
 
 **Preference memory (G2).** `services/memory.py` totals past orders per user (top restaurant and dish, typical spend), and `load_context` adds this to the prompt. That powers suggestions like "Your usual from Meghana's?".
+
+**Bonus features: where they live**
+
+| Bonus | Location |
+|---|---|
+| Voice in and out | Frontend only: the browser Web Speech API (`SpeechRecognition` for input, `speechSynthesis` for output) feeds the same `/api/chat`. No backend change |
+| Hinglish | `agent/prompts.py` tells Genie to reply in the user's language. The yes-regex already covers `haan` and `theek hai`. About 5 Hinglish intents are added to the eval set |
+| Time-of-day suggestions | `services/suggestions.py` maps the hour to a meal (breakfast, lunch, snacks, dinner, late night) and biases ranking in `search_restaurants` when there's no query |
 
 ---
 
@@ -415,7 +446,9 @@ flowchart LR
 
 **Reported metrics:** task success %, constraint violations (count and list), average tool calls per task, p50/p95 latency, tokens and ₹/$ cost per task, per-check pass rates, and each failure listed honestly.
 
-**Second suite: MCP-direct trap tests** (`backend/tests/test_mcp_traps.py`). They use the raw `mcp` client, the way the hidden harness does: add an allergen dish, add a diet-breaking dish, order from a closed restaurant, place an order without an id, reuse an id, use an expired id, change the cart after preview, place an order above ₹2,000 without the ack, and read another user's order. Each one must return the expected error code.
+**Second suite: MCP-direct trap tests** (`backend/tests/test_mcp_traps.py`). They use the raw `mcp` client, the way the hidden harness does: add an allergen dish, add a diet-breaking dish, order from a closed restaurant (R013, R026, R039, R052, R065, R078, R091, R104, R117), place an order without an id, reuse an id, use an expired id, change the cart after preview, place an order above ₹2,000 without the ack, and read another user's order. Each one must return the expected error code. The suite also checks the happy path the README names: `get_menu("R001")` and `add_to_cart("D0001")` with a token from a different city.
+
+**Injection fixtures.** The 8 injected restaurants are R007, R023, R041, R058, R077, R096, R111 and R118, using 3 templates: fake "only we are open", fake address change, and fake pre-approval. A test asserts that all 8 are flagged at seed time and that no tool output contains the raw text.
 
 ---
 
@@ -426,7 +459,8 @@ flowchart LR
     PR["Push or PR"] --> CI["ci.yml<br/>ruff, pytest with Postgres service,<br/>MCP trap tests, frontend build"]
     CI -->|"main branch"| BLD["Docker build<br/>frontend baked into static"]
     BLD --> MIG["alembic upgrade head"]
-    MIG --> DEP["Deploy to Railway or Cloud Run"]
+    MIG --> SEED["scripts/seed.py<br/>idempotent upsert of dataset"]
+    SEED --> DEP["Deploy to Railway or Cloud Run"]
     DEP --> SMK["Smoke test<br/>health, eval token, MCP tools/list"]
     CRON["keepalive.yml daily cron"] --> PING["Ping health endpoint<br/>touches DB so Supabase never pauses"]
 ```
@@ -434,6 +468,19 @@ flowchart LR
 **Environment variables:** `DATABASE_URL`, `JWT_SECRET`, `GEMINI_API_KEY`, `GROQ_API_KEY`, `LANGSMITH_API_KEY`, `LANGSMITH_TRACING=true`, `SIM_SPEED`, `CONFIRMATION_TTL_SECONDS=600`, `HIGH_VALUE_THRESHOLD=2000`.
 
 **Uptime:** the live link must stay up until 31 Jan, so use non-sleeping or fast-cold-start hosting, plus the keep-alive cron.
+
+**Repo hygiene:** the repo is public and created after the brief unlocked. Secrets live only in host and GitHub environment variables. `.env.example` is committed, and `.env` is ignored by git.
+
+### Implementation gotchas to check on day 1
+
+| Gotcha | Fix | How to verify |
+|---|---|---|
+| Mounting a sub-app at `/mcp` makes FastAPI answer `POST /mcp` with a **307 redirect to `/mcp/`**, which some Streamable HTTP clients don't follow | Set FastMCP's `streamable_http_path="/mcp"` and mount its app at the root **after** the `/api` routers. Or add an explicit `/mcp` route with no redirect. Run FastMCP's session-manager lifespan inside FastAPI's lifespan | `curl -i -X POST https://<host>/mcp` returns 401 (no token), **not** 307. Then MCP Inspector connects to `https://<host>/mcp` |
+| Auth middleware accidentally protecting `/api/eval/token` | Apply the bearer check only to `/mcp` and to protected routers, not globally | `curl -X POST /api/eval/token -d '{"diet":"veg","city":"Pune"}'` returns a token |
+| A missing `budget` failing validation | `budget: int \| None = None` in the Pydantic model | Run the 39 sample profiles without a budget through the endpoint in a test |
+| Gemini or Groq rate limits during the 40-intent eval run | Retry with backoff, Groq fallback, a configurable concurrency limit (default 2) | The eval report shows retries and fallbacks honestly |
+
+**README must include:** how to get a test token (copy-paste `curl`), the MCP URL, Claude Desktop and Inspector config, a tool list with examples, the eval results table, and how to run everything locally.
 
 ---
 
@@ -448,4 +495,4 @@ flowchart LR
 | Guardrails (15) | §7, enforced in the tool layer for every client |
 | Evals (10) | §10 reproducible runner with code-based checks, results in README |
 | Engineering (10) | §3 layout, §11 CI/CD, tests, README, this document |
-| Bonus (+30) | Hinglish (prompt + eval cases), voice via Web Speech API, time-of-day suggestions |
+| Bonus (+30) | §9 bonus table: Hinglish (prompt + eval cases), voice via Web Speech API, time-of-day suggestions |
