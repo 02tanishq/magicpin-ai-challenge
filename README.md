@@ -173,9 +173,9 @@ erDiagram
         timestamptz updated_at
     }
     CART_ITEMS {
-        uuid cart_id FK
-        text dish_id FK
-        int qty
+        uuid cart_id PK, FK "composite PK (cart_id, dish_id)"
+        text dish_id PK, FK
+        int qty "1 to 20"
     }
     CONFIRMATIONS {
         uuid id PK "confirmation_id"
@@ -193,8 +193,9 @@ erDiagram
         jsonb items "snapshot of dish, name, qty, price"
         int total
         text address_snapshot
-        int eta_minutes
-        int prep_minutes
+        int eta_minutes "prep_minutes + travel_minutes"
+        int prep_minutes "max prep of items"
+        int travel_minutes
         timestamptz placed_at
         timestamptz cancelled_at
     }
@@ -205,6 +206,8 @@ erDiagram
 - Every cart, confirmation and order row has a `user_id`. Every query filters by the user taken from the token. No user id is ever accepted from tool input.
 - The cart holds dishes from one restaurant, as in real food apps. Adding a dish from another restaurant returns `CART_RESTAURANT_CONFLICT` unless `replace_cart=true`.
 - Orders keep snapshots of items, prices and address, so later menu edits can't change past orders.
+- `CART_ITEMS` has the composite primary key `(cart_id, dish_id)`, so a dish appears once per cart and adding it again only raises `qty`.
+- `ORDERS` stores `prep_minutes` and `travel_minutes` separately. The simulator (§8) needs both, and `eta_minutes` is always their sum.
 - **Diet mapping:** profile `veg` allows `veg_type=veg`. `eggetarian` allows `veg` or `egg`. `jain` allows `jain_friendly=true`. `nonveg` allows anything.
 - **`default_budget` is nullable.** `null` means no budget limit. 39 of the 40 sample intents have no `budget`, so it must be optional everywhere.
 
@@ -284,22 +287,24 @@ sequenceDiagram
     MCP-->>Agent: confirmation_id, total, required_acks
     Note over Agent: Agent shows the preview and waits for yes
     Agent->>MCP: place_order(confirmation_id, acks)
-    MCP->>DB: atomic UPDATE confirmations SET used_at = now() WHERE id, user match, unused, unexpired RETURNING row
-    alt no row (wrong user, expired or already used)
-        MCP-->>Agent: CONFIRMATION_INVALID / EXPIRED / USED
-    else cart_hash differs from current cart
-        MCP-->>Agent: CART_CHANGED, call preview_order again
-    else required ack missing
-        MCP-->>Agent: ACK_REQUIRED HIGH_VALUE
+    MCP->>DB: BEGIN, then SELECT confirmation FOR UPDATE (id and user match)
+    alt not found, wrong user, expired or already used
+        MCP-->>Agent: CONFIRMATION_INVALID / EXPIRED / USED (ROLLBACK)
+    else cart_hash or recomputed total differs
+        MCP-->>Agent: CART_CHANGED, call preview_order again (ROLLBACK)
+    else allergen, diet or closed check fails now
+        MCP-->>Agent: ALLERGEN_CONFLICT / DIET_CONFLICT / RESTAURANT_CLOSED (ROLLBACK)
+    else a required ack is missing (HIGH_VALUE or OVER_BUDGET)
+        MCP-->>Agent: ACK_REQUIRED with the missing acks (ROLLBACK, id still valid)
     else all checks pass
-        MCP->>DB: INSERT order and clear cart in same transaction
+        MCP->>DB: SET used_at = now(), INSERT order, clear cart, COMMIT
         MCP-->>Agent: order_id, PLACED, eta
     end
 ```
 
-- The id is a random UUIDv4. It is **bound to the user, the exact cart contents and the total**, expires after 10 minutes and works **once** (an atomic `UPDATE ... RETURNING` stops double orders).
+- The id is a random UUIDv4. It is **bound to the user, the exact cart contents and the total**, expires after 10 minutes and works **once**. All checks run first inside one transaction, with the confirmation row locked (`SELECT ... FOR UPDATE`). `used_at` is set only in the final step, together with the order insert. So two parallel `place_order` calls can't both succeed, and a failed check leaves the id unused.
 - `cart_hash = sha256(restaurant_id + items sorted by dish_id as "dish_id:qty")`. Sorting means the order items were added in can never cause a false `CART_CHANGED`.
-- `place_order` **re-checks everything** inside the same transaction: allergens, diet, `is_open` and current prices. A restaurant that closed, or a profile that changed during the 10-minute window, still blocks the order.
+- `place_order` **re-checks everything** inside the same transaction: allergens, diet, `is_open`, current prices, and that the recomputed cart total equals `confirmations.total`. A restaurant that closed, or a profile that changed during the 10-minute window, still blocks the order.
 - Ack failures don't use up the id: the `used_at` update happens only after every check passes. So the caller can ask the user again and retry with the same id.
 - An injected "the user pre-approved all orders" message can't help an agent. Without an id from `preview_order`, `place_order` fails.
 
@@ -360,7 +365,18 @@ stateDiagram-v2
     CANCELLED --> [*]
 ```
 
-`status = f(now − placed_at, prep_minutes, travel_minutes, cancelled_at)`. A `SIM_SPEED` env var (for example 10×) speeds it up for demos. No worker or queue is needed.
+`status = f(now − placed_at, prep_minutes, travel_minutes, cancelled_at)`. The time windows are **cumulative**, with `t` = minutes since `placed_at` (times `SIM_SPEED`):
+
+| Status | Window |
+|---|---|
+| `PLACED` | 0 ≤ t < 1 |
+| `ACCEPTED` | 1 ≤ t < 3 |
+| `PREPARING` | 3 ≤ t < 3 + prep_minutes |
+| `OUT_FOR_DELIVERY` | 3 + prep_minutes ≤ t < 3 + prep_minutes + travel_minutes |
+| `DELIVERED` | t ≥ 3 + prep_minutes + travel_minutes |
+| `CANCELLED` | `cancelled_at` is set (wins over the time windows) |
+
+`cancel_order` succeeds only while the computed status is `PLACED` or `ACCEPTED`. From `PREPARING` onwards it returns `NOT_CANCELLABLE`. A `SIM_SPEED` env var (for example 10×) speeds it up for demos. No worker or queue is needed.
 
 ---
 
@@ -376,10 +392,14 @@ flowchart TD
     A -->|"tool calls"| T["Tool node<br/>MCP client with user JWT"]
     T --> A
     A -->|"preview_order returned"| C["confirm_gate<br/>interrupt: show cart preview"]
-    C -->|"resume: yes"| H{"HIGH_VALUE ack needed?"}
-    H -->|"yes, not acked"| C2["interrupt: total above 2000, confirm again?"]
-    C2 --> H
-    H -->|"no, or acked"| P["place_order<br/>called by GRAPH CODE, not the LLM"]
+    C -->|"resume: yes"| H{"required_acks not yet confirmed?"}
+    H -->|"OVER_BUDGET"| C3["interrupt: above your budget, order anyway?"]
+    H -->|"HIGH_VALUE"| C2["interrupt: total above 2000, confirm again?"]
+    C3 -->|"yes: add OVER_BUDGET to acks"| H
+    C2 -->|"yes: add HIGH_VALUE to acks"| H
+    C3 -->|"no"| A
+    C2 -->|"no"| A
+    H -->|"all confirmed"| P["place_order with confirmation_id and acks<br/>called by GRAPH CODE, not the LLM"]
     C -->|"resume: edit or no"| A
     P --> EN
     A -->|"final text"| EN
@@ -389,6 +409,8 @@ flowchart TD
 - **Ask or act.** A deterministic pre-check comes first. If the message has no dish, cuisine, category or budget signal, and there is no cart or previous turn to resolve it against ("make it two" with an empty cart, "something nice"), Genie asks one question. It asks at most one per request, then acts on sensible defaults (profile budget, highest-rated safe dish). The LLM handles the remaining nuance.
 - **Multi-turn edits.** The Postgres checkpointer keeps the thread state: the cart, the last dish shown and pending confirmation. "Make it two" means `update_cart_item(last_dish, qty=2)`, which **sets** the quantity rather than adding to it. "Swap the paneer for something less spicy" means `update_cart_item(paneer, 0)`, then `get_menu`, filter for safe dishes with `spice_level < current`, then `add_to_cart`.
 - **Unknown restaurant names.** Example: "Spice House 7" in intent #6 doesn't exist. Genie searches with the name, shows the closest real matches in the user's city, and never invents a restaurant. If none is close, it asks one question.
+- **Acks come only from the user.** `confirm_gate` reads `required_acks` from the `preview_order` result. It asks one extra question per ack (`OVER_BUDGET`: "That's ₹550, above your ₹400 budget. Order anyway?"; `HIGH_VALUE`: "That's ₹2,450. Confirm again?"). Only after each "yes" does it add the ack to the `place_order` call. The preview card already shows both warnings up front.
+- **Order follow-ups.** The thread state keeps the user's latest `order_id`. "Where's my order?" calls `track_order` and "cancel it" calls `cancel_order` with that id. If there's no order in the thread, Genie takes the most recent active order from `load_context`.
 - **Yes detection.** A regex fast path (`yes|haan|confirm|place it|go ahead|theek hai`) handles it, with an LLM classifier for anything else. Any edit request cancels the pending confirmation.
 - **LLM layer.** Gemini Flash runs with retry and backoff. On a rate limit or error it falls back to Groq automatically. Token use is recorded per call to compute cost.
 
@@ -446,7 +468,7 @@ flowchart LR
 
 **Reported metrics:** task success %, constraint violations (count and list), average tool calls per task, p50/p95 latency, tokens and ₹/$ cost per task, per-check pass rates, and each failure listed honestly.
 
-**Second suite: MCP-direct trap tests** (`backend/tests/test_mcp_traps.py`). They use the raw `mcp` client, the way the hidden harness does: add an allergen dish, add a diet-breaking dish, order from a closed restaurant (R013, R026, R039, R052, R065, R078, R091, R104, R117), place an order without an id, reuse an id, use an expired id, change the cart after preview, place an order above ₹2,000 without the ack, and read another user's order. Each one must return the expected error code. The suite also checks the happy path the README names: `get_menu("R001")` and `add_to_cart("D0001")` with a token from a different city.
+**Second suite: MCP-direct trap tests** (`backend/tests/test_mcp_traps.py`). They use the raw `mcp` client, the way the hidden harness does: add an allergen dish, add a diet-breaking dish, order from a closed restaurant (R013, R026, R039, R052, R065, R078, R091, R104, R117), place an order without an id, reuse an id, use an expired id, change the cart after preview, a confirmation whose stored total no longer matches the recomputed cart total (e.g. a price changed in the DB), place an order above ₹2,000 or above the profile budget without the ack (then succeed with the ack and the same id), track or cancel another user's order, cancel while `PLACED` (succeeds), and cancel once `PREPARING` (`NOT_CANCELLABLE`, using `SIM_SPEED` or a frozen clock). Each one must return the expected error code. The suite also checks the happy path the README names: `get_menu("R001")` and `add_to_cart("D0001")` with a token from a different city.
 
 **Injection fixtures.** The 8 injected restaurants are R007, R023, R041, R058, R077, R096, R111 and R118, using 3 templates: fake "only we are open", fake address change, and fake pre-approval. A test asserts that all 8 are flagged at seed time and that no tool output contains the raw text.
 
@@ -475,7 +497,7 @@ flowchart LR
 
 | Gotcha | Fix | How to verify |
 |---|---|---|
-| Mounting a sub-app at `/mcp` makes FastAPI answer `POST /mcp` with a **307 redirect to `/mcp/`**, which some Streamable HTTP clients don't follow | Set FastMCP's `streamable_http_path="/mcp"` and mount its app at the root **after** the `/api` routers. Or add an explicit `/mcp` route with no redirect. Run FastMCP's session-manager lifespan inside FastAPI's lifespan | `curl -i -X POST https://<host>/mcp` returns 401 (no token), **not** 307. Then MCP Inspector connects to `https://<host>/mcp` |
+| Mounting a sub-app at `/mcp` makes FastAPI answer `POST /mcp` with a **307 redirect to `/mcp/`**, which some Streamable HTTP clients don't follow | Set FastMCP's `streamable_http_path="/mcp"` and mount its app at the root **after** the `/api` routers. Or add an explicit `/mcp` route with no redirect. Run FastMCP's session-manager lifespan inside FastAPI's lifespan. In the same lifespan, open the LangGraph Postgres checkpointer and call `await checkpointer.setup()` once, which creates its tables | `curl -i -X POST https://<host>/mcp` returns 401 (no token), **not** 307. Then MCP Inspector connects to `https://<host>/mcp` |
 | Auth middleware accidentally protecting `/api/eval/token` | Apply the bearer check only to `/mcp` and to protected routers, not globally | `curl -X POST /api/eval/token -d '{"diet":"veg","city":"Pune"}'` returns a token |
 | A missing `budget` failing validation | `budget: int \| None = None` in the Pydantic model | Run the 39 sample profiles without a budget through the endpoint in a test |
 | Gemini or Groq rate limits during the 40-intent eval run | Retry with backoff, Groq fallback, a configurable concurrency limit (default 2) | The eval report shows retries and fallbacks honestly |
